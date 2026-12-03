@@ -41,11 +41,26 @@ except ImportError:  # Allows offline protocol testing with an injected client o
     openai = None  # type: ignore[assignment]
 
 import taskbridge
-from harness.engineering import TrayAABB, check_mep_tray_clashes, scan_cross_document_traps
+from harness.engineering import (
+    ClauseSpec,
+    TrayAABB,
+    audit_supersession_conflicts,
+    audit_unit_consistency,
+    check_mep_tray_clashes,
+    scan_cross_document_traps,
+)
 from harness.physics import (
     convert_unit,
     verify_dimensional_consistency,
     verify_physical_admissibility,
+)
+from harness.solvers import (
+    CivilEarthworkSolver,
+    ElectricalFeederSolver,
+    MechanicalHydraulicSolver,
+    StructuralBeamSolver,
+    calculate_asce7_wind_pressure,
+    calculate_terzaghi_consolidation,
 )
 
 MODEL_API = os.environ.get("MODEL_API", "")
@@ -1011,6 +1026,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
         "verify_deliverables",
         "verify_units_and_bounds",
         "scan_engineering_traps",
+        "run_engineering_calc",
         "mcp_call",
     }
 
@@ -1196,20 +1212,61 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     "name": "scan_engineering_traps",
                     "description": (
                         "Scan task documents for cross-document traps (superseded revisions, NOAA ambient "
-                        "temperatures, backfill thermal resistivity, footing elevation, sprinkler clearance) "
-                        "or check 3D MEP tray AABBs for penetrations > 2mm."
+                        "temperatures, backfill thermal resistivity, footing elevation, sprinkler clearance), "
+                        "resolve governing clauses by authority rank (Preliminary..AHJ_Letter), audit text "
+                        "for mixed SI/Imperial units, or check 3D MEP tray AABBs for penetrations > 2mm."
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "documents": {"type": "object"},
                             "min_headroom_mm": {"type": "number"},
+                            "clauses": {
+                                "type": "array",
+                                "items": {"type": "object"},
+                            },
+                            "selected_topics": {"type": "object"},
+                            "text": {"type": "string"},
+                            "strip_parenthetical_conversions": {"type": "boolean"},
                             "trays": {
                                 "type": "array",
                                 "items": {"type": "object"},
                             },
                             "same_service_only": {"type": "boolean"},
                         },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_engineering_calc",
+                    "description": (
+                        "Run closed-form deterministic engineering calculators: "
+                        "'structural_beam' (AISC 360 LRFD W-beam bending/shear/L360), "
+                        "'electrical_feeder' (NEC 75C Cu ampacity, ambient/fill derating, 3% VD), "
+                        "'mechanical_loop_lcc' (Swamee-Jain Darcy-Weisbach head loss & 25-yr LCC), "
+                        "'civil_earthwork' (shrinkage-adjusted cut/fill balance & wetland buffer), "
+                        "'asce7_wind' (ASCE 7-16 Sec. 26.10 Exposure C velocity pressure q_z), "
+                        "or 'terzaghi_consolidation' (1D NC/OC primary consolidation settlement)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "solver": {
+                                "type": "string",
+                                "enum": [
+                                    "structural_beam",
+                                    "electrical_feeder",
+                                    "mechanical_loop_lcc",
+                                    "civil_earthwork",
+                                    "asce7_wind",
+                                    "terzaghi_consolidation",
+                                ],
+                            },
+                            "params": {"type": "object"},
+                        },
+                        "required": ["solver", "params"],
                     },
                 },
             },
@@ -1531,9 +1588,118 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                         trays,
                         same_service_only=bool(args.get("same_service_only", False)),
                     )
+                clauses_raw = args.get("clauses")
+                if isinstance(clauses_raw, list) and clauses_raw:
+                    clauses = [
+                        ClauseSpec(
+                            doc_id=str(c["doc_id"]),
+                            authority=str(c["authority"]),
+                            revision_date=str(c.get("revision_date", "")),
+                            value=c["value"],
+                            topic=str(c.get("topic", "default")),
+                            locator=str(c.get("locator", "")),
+                        )
+                        for c in clauses_raw
+                    ]
+                    sel = args.get("selected_topics")
+                    out["supersession"] = audit_supersession_conflicts(
+                        clauses,
+                        selected_by_topic=sel if isinstance(sel, dict) else None,
+                    )
+                txt_check = args.get("text")
+                if isinstance(txt_check, str) and txt_check.strip():
+                    out["unit_consistency"] = audit_unit_consistency(
+                        txt_check,
+                        strip_parenthetical_conversions=bool(args.get("strip_parenthetical_conversions", False)),
+                    )
                 if not out:
-                    return "error: provide non-empty 'documents' or 'trays'"
+                    return "error: provide non-empty 'documents', 'trays', 'clauses', or 'text'"
                 return _clip(json.dumps(out, ensure_ascii=False))
+            if name == "run_engineering_calc":
+                solver_name = str(args["solver"])
+                p = args.get("params") or {}
+                if not isinstance(p, dict):
+                    return "error: 'params' must be a JSON object"
+                if solver_name == "structural_beam":
+                    s = StructuralBeamSolver(
+                        Fy_ksi=float(p.get("Fy_ksi", 50.0)),
+                        E_ksi=float(p.get("E_ksi", 29000.0)),
+                    )
+                    res = s.evaluate_w_beam(
+                        span_ft=float(p["span_ft"]),
+                        w_dead_klf=float(p["w_dead_klf"]),
+                        w_live_klf=float(p["w_live_klf"]),
+                        Zx_in3=float(p["Zx_in3"]),
+                        Ix_in4=float(p["Ix_in4"]),
+                        d_in=float(p["d_in"]),
+                        tw_in=float(p["tw_in"]),
+                    )
+                    return json.dumps(res)
+                if solver_name == "electrical_feeder":
+                    s = ElectricalFeederSolver()
+                    res = s.evaluate_feeder(
+                        load_kVA=float(p["load_kVA"]),
+                        voltage_LL=float(p["voltage_LL"]),
+                        length_ft=float(p["length_ft"]),
+                        gauge=str(p["gauge"]),
+                        power_factor=float(p.get("power_factor", 0.90)),
+                        ambient_temp_C=float(p.get("ambient_temp_C", 35.0)),
+                        conduit_conductors=int(p.get("conduit_conductors", 3)),
+                    )
+                    return json.dumps(res)
+                if solver_name == "mechanical_loop_lcc":
+                    s = MechanicalHydraulicSolver(
+                        discount_rate=float(p.get("discount_rate", 0.05)),
+                        elec_rate_kwh=float(p.get("elec_rate_kwh", 0.12)),
+                    )
+                    res = s.evaluate_loop_lcc(
+                        flow_gpm=float(p["flow_gpm"]),
+                        length_ft=float(p["length_ft"]),
+                        pipe_id_in=float(p["pipe_id_in"]),
+                        roughness_in=float(p.get("roughness_in", 0.0018)),
+                        op_hours_yr=float(p.get("op_hours_yr", 6000.0)),
+                        pump_eff=float(p.get("pump_eff", 0.78)),
+                        motor_eff=float(p.get("motor_eff", 0.92)),
+                        capital_cost=float(p.get("capital_cost", 45000.0)),
+                    )
+                    return json.dumps(res)
+                if solver_name == "civil_earthwork":
+                    s = CivilEarthworkSolver()
+                    res = s.evaluate_earthwork_balance(
+                        cut_vol_cy=float(p["cut_vol_cy"]),
+                        fill_vol_cy=float(p["fill_vol_cy"]),
+                        shrink_factor=float(p.get("shrink_factor", 0.88)),
+                        max_import_export_pct=float(p.get("max_import_export_pct", 5.0)),
+                    )
+                    if "min_distance_ft" in p:
+                        res["wetland_buffer_ok"] = s.verify_wetland_buffer(
+                            float(p["min_distance_ft"]),
+                            float(p.get("required_buffer_ft", 100.0)),
+                        )
+                    return json.dumps(res)
+                if solver_name == "asce7_wind":
+                    return json.dumps(
+                        calculate_asce7_wind_pressure(
+                            V_mph=float(p["V_mph"]),
+                            z_ft=float(p["z_ft"]),
+                            Kd=float(p.get("Kd", 0.85)),
+                            Kzt=float(p.get("Kzt", 1.0)),
+                            Ke=float(p.get("Ke", 1.0)),
+                        )
+                    )
+                if solver_name == "terzaghi_consolidation":
+                    return json.dumps(
+                        calculate_terzaghi_consolidation(
+                            H0_ft=float(p["H0_ft"]),
+                            e0=float(p["e0"]),
+                            sigma_v0_psf=float(p["sigma_v0_psf"]),
+                            delta_sigma_psf=float(p["delta_sigma_psf"]),
+                            sigma_p_psf=float(p["sigma_p_psf"]),
+                            Cc=float(p.get("Cc", 0.35)),
+                            Cr=float(p.get("Cr", 0.05)),
+                        )
+                    )
+                return f"error: unknown solver {solver_name!r}"
             if name == "mcp_call":
                 srv_name = str(args["server"])
                 if srv_name not in mcp_clients:
@@ -1667,18 +1833,26 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
             has_tools = bool(getattr(msg, "tool_calls", None))
             aborted_reply = _is_aborted_reply(raw_content) and not has_tools
             placeholder_reply = final and not aborted_reply and _has_unresolved_placeholder(raw_content) and not has_tools
+            mixed_units_reply = (
+                final
+                and nudges == 0
+                and not aborted_reply
+                and not placeholder_reply
+                and not has_tools
+                and audit_unit_consistency(raw_content, strip_parenthetical_conversions=True)["mixed_families"]
+            )
             text = head + ("" if (aborted_reply or placeholder_reply) and head else raw_content)
             if final and text and not _is_aborted_reply(text) and not _has_unresolved_placeholder(text):
                 session.final_message = text
             turn = msg.model_dump(exclude_none=True) if hasattr(msg, "model_dump") else dict(msg)
             if wrap or not has_tools:
                 turn.pop("tool_calls", None)
-                if raw_content and not aborted_reply and not placeholder_reply:
+                if raw_content and not aborted_reply and not placeholder_reply and not mixed_units_reply:
                     messages.append(turn)
-                if wrap or (not aborted_reply and not placeholder_reply and not cut) or nudges >= MAX_NUDGES:
+                if wrap or (not aborted_reply and not placeholder_reply and not mixed_units_reply and not cut) or nudges >= MAX_NUDGES:
                     return "" if _is_aborted_reply(text) else text
                 nudges = nudges + 1
-                head = head if (aborted_reply or placeholder_reply) else text
+                head = head if (aborted_reply or placeholder_reply or mixed_units_reply) else text
                 messages.append(
                     {
                         "role": "user",
@@ -1691,7 +1865,11 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                                 else (
                                     "Your final summary contains unresolved placeholders (TODO/TBD/FIXME/???); replace every placeholder with verified numbers and deliverables before answering."
                                     if placeholder_reply
-                                    else "Continue, and finish with your answer."
+                                    else (
+                                        "Your final summary mixes SI and Imperial units outside parenthetical conversions; verify unit consistency and standardize your primary unit system before answering."
+                                        if mixed_units_reply
+                                        else "Continue, and finish with your answer."
+                                    )
                                 )
                             )
                         ),

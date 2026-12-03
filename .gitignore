@@ -224,3 +224,7 @@ __marimo__/
 
 # Files
 PLE Last exam.pdf
+
+# macOS
+.DS_Store
+**/.DS_Store

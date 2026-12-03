@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
 import re
 from typing import Any, Sequence
@@ -164,3 +164,106 @@ def check_mep_tray_clashes(
                     }
                 )
     return {"clash_count": len(clashes), "clashes": clashes}
+
+
+AUTHORITY_RANK: dict[str, int] = {
+    "Preliminary": 10,
+    "Permit": 20,
+    "Bid": 30,
+    "IFC": 40,
+    "Field_Directive": 50,
+    "RFI_Response": 60,
+    "Addendum": 70,
+    "AHJ_Letter": 80,
+}
+
+_SI_PATTERN = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:kPa|MPa|GPa|Pa|mm4|m4|mm2|m2|mm|cm|kN/m|N/m|kN|kW|MW|L/s|m3/s|m/s)\b"
+)
+_IMP_PATTERN = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:psf|psi|ksi|kips|kip|lbf|plf|klf|in4|ft2|in2|ft|in|BTU|CFM|mph)\b"
+)
+_DUAL_PAREN_RE = re.compile(r"\([^)]*\)")
+_PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b|\?\?\?", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ClauseSpec:
+    """Single contractual or technical clause parsed from project documents."""
+
+    doc_id: str
+    authority: str
+    revision_date: str
+    value: Any
+    topic: str = "default"
+    locator: str = ""
+
+
+def resolve_authority(clauses: Sequence[ClauseSpec]) -> ClauseSpec:
+    """Return the governing clause by authority rank, breaking ties by latest revision_date."""
+    if not clauses:
+        raise ValueError("clauses must be non-empty")
+    return max(clauses, key=lambda c: (AUTHORITY_RANK.get(c.authority, 0), c.revision_date))
+
+
+def audit_supersession_conflicts(
+    clauses: Sequence[ClauseSpec],
+    selected_by_topic: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Group clauses by topic, resolve governing specs, and flag stale cited values."""
+    grouped: dict[str, list[ClauseSpec]] = {}
+    for clause in clauses:
+        grouped.setdefault(clause.topic, []).append(clause)
+
+    governing: dict[str, ClauseSpec] = {}
+    conflicts: list[str] = []
+    for topic, items in grouped.items():
+        winner = resolve_authority(items)
+        governing[topic] = winner
+        superseded = [c for c in items if c != winner and c.value != winner.value]
+        if selected_by_topic and topic in selected_by_topic:
+            chosen = selected_by_topic[topic]
+            if chosen != winner.value:
+                conflicts.append(
+                    f"Topic {topic!r}: selected {chosen!r}, overridden by "
+                    f"{winner.doc_id} ({winner.authority}, {winner.revision_date}) = {winner.value!r} "
+                    f"(superseded {len(superseded)} older clause(s))."
+                )
+    return {
+        "governing": {k: asdict(v) for k, v in governing.items()},
+        "conflicts": conflicts,
+        "ok": len(conflicts) == 0,
+    }
+
+
+def audit_unit_consistency(text: str, strip_parenthetical_conversions: bool = False) -> dict[str, Any]:
+    """Detect mixed SI and Imperial units in the same engineering deliverable or calculation."""
+    cleaned = _DUAL_PAREN_RE.sub("", text) if strip_parenthetical_conversions else text
+    si_hits = _SI_PATTERN.findall(cleaned)
+    imp_hits = _IMP_PATTERN.findall(cleaned)
+    return {
+        "si_count": len(si_hits),
+        "imperial_count": len(imp_hits),
+        "mixed_families": bool(si_hits and imp_hits),
+        "si_examples": si_hits[:5],
+        "imperial_examples": imp_hits[:5],
+    }
+
+
+def audit_final_message(
+    text: str,
+    require_final_msg: bool = True,
+    strip_dual_parens: bool = False,
+) -> list[str]:
+    """Check deliverable text quality, placeholders, unit homogeneity, and quantitative content."""
+    issues: list[str] = []
+    if require_final_msg and len(text.strip()) < 80:
+        issues.append("Deliverable too short (<80 chars) for final_message.md rubric.")
+    if _PLACEHOLDER_RE.search(text):
+        issues.append("Unresolved placeholder token (TODO/TBD/FIXME/???) detected.")
+    units = audit_unit_consistency(text, strip_parenthetical_conversions=strip_dual_parens)
+    if units["mixed_families"]:
+        issues.append(f"Mixed SI ({units['si_examples']}) and Imperial ({units['imperial_examples']}) units.")
+    if text.strip() and not re.search(r"\d", text):
+        issues.append("No quantitative values found in deliverable.")
+    return issues
