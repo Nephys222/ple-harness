@@ -9,7 +9,7 @@
 ## 1. Insights & Failures (25 pts)
 *Project is in initial setup. Baseline dev evaluation runs will be recorded here.*
 
-- **Current State:** Initialized the `ple-harness` repository with the PLE WebSocket/MCP protocol bridge (`taskbridge.py`), OpenAI-compatible agent loop (`serve.py`), dependency manifest (`requirements.txt`), and `submission.yaml` targeting `google-cloud/gemini-4-hydrogen`.
+- **Current State:** Initialized `ple-harness` by adapting the `veriflow-ple-starter` architecture (`taskbridge.py`, `serve.py`, `requirements.txt`, `submission.yaml`) targeting `google-cloud/gemini-4-hydrogen`.
 - **Next Steps:** Run baseline evaluation on the 29 public dev tasks (`uv run python eval/run.py`) to establish initial pass/fail metrics and identify discipline-specific failure modes.
 
 ### 1.1 Failure Breakdown
@@ -26,12 +26,13 @@ Figure 1: *Pending baseline dev-set run.* Failures will be categorized by discip
 *Ablation notes and surprising findings will be added after baseline evaluation.*
 
 ## 2. Architecture & Reasoning (25 pts)
-The harness is structured around the official PLE evaluator–container WebSocket architecture:
+The harness adapts the `veriflow-ple-starter` architecture built on the official PLE evaluator–container WebSocket protocol:
 
-- **Entry & Configuration (`submission.yaml`, `requirements.txt`):** Installs `openai==3.26.1` and `websockets==15.0.1` into `/opt/harness/venv` and launches `serve.py` with `COMPACT_AT_TOKENS=120000` and `REASONING_EFFORT=high`.
-- **Control Loop (`serve.py`):** Streaming OpenAI-compatible tool-calling loop with automatic deadline-aware wrap-up, retry/backoff recovery, and context compaction over 6-hour runs.
-- **Container & Tool Bridge (`taskbridge.py`):** Exposes container shell execution (`Session.exec`), file I/O (`Session.read_file`, `Session.write_file`), and local task MCP servers (`MCPClient` for documents, spreadsheets, email, CAD).
-- **Modular Extensions (`harness/`):** Prepared package directory for upcoming engineering verification helpers, specialized prompts, and domain-specific tool wrappers.
+- **Entry & Configuration (`submission.yaml`, `requirements.txt`):** Installs `openai>=1.68.0` and `websockets>=14.0` into `/opt/harness/venv` and launches `serve.py` targeting `google-cloud/gemini-4-hydrogen` (`MAX_OUTPUT_TOKENS=32000`, `LOG_LEVEL=info`).
+- **Model & Gateway Sanitization (`serve.py`):** `_sanitize_kwargs()` strips disallowed parameters per `google-cloud/<id>` model family (including `gemini-4-*` constraints), handles `MAX_NUDGES=3` continuation nudges, and retries transient `408`/`409`/`429`/`>=500` errors.
+- **Container & Streamable-HTTP MCP Bridge (`taskbridge.py`):** Implements WebSocket protocol v1 (`Session.exec`, `read_file`, `write_file`) plus `MCPClient` (`2025-06-18`) with `Mcp-Session-Id` negotiation, JSON/SSE parsing, priority server ordering (`openproject_mcp`, `wiki_js_mcp`, `mysql`), and `search_mcp_tools`/`call_mcp_tool` routing when tool catalogs exceed 80 tools.
+- **Stage-0 Isolation & Deliverable Gates (`serve.py`):** Captures an immutable Stage-0 `(size, mtime_ns)` snapshot to avoid auditing unchanged reference inputs, mirrors `/filesystem/*/output/submission.zip`, audits `DCR >= 0.95` and `MASKED-FAIL` discrepancies, and enforces CSV/XLSX `Register` and DOCX (`word/document.xml`) integrity gates.
+- **Modular Extensions (`harness/`):** Prepared package directory for upcoming engineering verification helpers and domain-specific extensions.
 
 *Architecture diagram (Figure 2) and a step-by-step dev task walkthrough (vs. a practicing engineer's workflow) will be added once dev runs are complete.*
 
