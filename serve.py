@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import contextlib
 import csv
 import hashlib
@@ -78,21 +79,40 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
 WRAP_UP_SEC = 240
-PLAN_SHARE = 0.10
-CHECK_SHARE = 0.25
+PLAN_SHARE = 0.08
+CHECK_SHARE = 0.18
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
 MAX_NUDGES = 3
 RESULT_CHARS = 20_000
-COMPACT_AT_TOKENS = 150_000
+_GEMINI_4_RE = re.compile(r"gemini-(?:[4-9]|[1-9][0-9])")
+COMPACT_AT_TOKENS = int(
+    os.environ.get("COMPACT_AT_TOKENS")
+    or ("450000" if (_GEMINI_4_RE.search(MODEL.lower()) or _GEMINI_4_RE.search(MODEL_API.lower())) else "150000")
+)
+KEEP_RECENT_TOOL_OUTPUTS = 12
 CUT_KEEP = 1_200
-RETRY_WAITS = (3, 10, 25, 60)
+MAX_IMAGE_BYTES = 5 << 20
+RETRY_WAITS = (5, 15, 30, 60, 120, 180)
 MCP_DIRECT_LIMIT = 80
 MCP_SEARCH_CAP = 50
 CLAIM_MARGIN_WARN_RATIO = 0.95
 WORKSPACE_INDEX_MAX_FILES = 120
 WORKSPACE_INDEX_MAX_CHARS = 6_000
 WORKSPACE_XLSX_INSPECT_LIMIT = 15
+_CALL_FIELDS = {"index", "id", "type", "function"}
+_FUNCTION_FIELDS = {"name", "arguments"}
+_DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
 _MCP_PRIORITY_ORDER = {
     "openproject_mcp": 0,
     "openproject": 0,
@@ -111,7 +131,6 @@ _MCP_PRIORITY_ORDER = {
     "code_execution": 31,
     "stirrup_code_execution": 32,
 }
-_GEMINI_4_RE = re.compile(r"gemini-(?:[4-9]|[1-9][0-9])")
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length|exceed[^.]{0,40}(token|context)",
     re.I,
@@ -119,34 +138,44 @@ CONTEXT_FULL = re.compile(
 
 PLANNER_SYSTEM = (
     "You are the Lead Engineering Planner inside an offline Linux container (workdir {workdir}). "
-    "Inspect all project drawings, schedules, addenda, RFIs, and any MCP tools (prefer authenticated `mcp__*`/`mcp_call` "
-    "over raw localhost `curl`), without creating or modifying files. Output an authoritative execution plan listing: "
-    "(1) every required deliverable path and format, (2) governing document revisions (reconciling RFIs/Addenda that override "
-    "preliminary NOAA ambient temperatures, soil thermal resistivity, or footing datums) and unit systems, (3) every hard "
-    "safety or code feasibility gate (including cumulative leaf-to-root constraints, hard spatial clearances overriding soft "
-    "prompt preferences, and same-service corner trim `w/2 + 15 mm`), and (4) deterministic Python verification scripts to "
-    "run before finishing."
+    "Inspect all project drawings, schedules, addenda, RFIs, schematics, and connected MCP tools "
+    "(prefer authenticated `mcp__*`/`mcp_call` over raw localhost `curl`), without creating or modifying files. "
+    "Use `read_file` directly on `.png`/`.jpg`/`.webp` images to inspect diagrams visually. "
+    "Output an authoritative execution plan listing: "
+    "(1) every required deliverable path, file format, and any required MCP portal/database updates, "
+    "(2) governing document revisions (`AHJ_Letter > Addendum > RFI_Response > Field_Directive > IFC > Bid > Permit > Preliminary`) "
+    "and primary unit system, "
+    "(3) every hard safety, code, clearance, and boundary constraint (`G = 1`), plus the economic/performance objective (`O'`) to optimize, and "
+    "(4) the deterministic Python scripts and verification checks to run before finishing."
 )
 
 WORKER_SYSTEM = (
-    "You are the Responsible Physical Engineer working in {workdir}. Execute all calculations via "
-    "deterministic Python scripts with full float64 precision (never mental arithmetic), apply governing RFI ambient/soil "
-    "derating and lug-capped cumulative constraints, use `math.ceil` for integer package/carton quantities, write atomic "
-    "constraint registers (one governing doc+clause per row, <= 8 numbers/row, explicit numeric `value`, <= 150 rows), trim "
-    "3D BIM/IFC perpendicular corner/T-junction extrusions by `half_width + 15 mm` to prevent same-service >2 mm overlaps "
-    "inside the 250 mm joint window, log key numeric deliverables with `verify_claims` (value, unit, expr, inputs, limit, "
-    "sense, naive_value, clauses, evidence), write deliverables to the exact required paths, and run `verify_deliverables` "
-    "before finishing."
+    "You are the Responsible Physical Engineer working in {workdir}. "
+    "Follow a two-stage design workflow: first satisfy every hard safety, code, and spatial clearance constraint (`G = 1`) "
+    "using deterministic float64 Python scripts (never mental arithmetic); once feasible, optimize cost/weight/energy objective (`O'`) "
+    "with Python (`scipy.optimize`, MILP, or parametric search) while preserving safety margin (`DCR <= 0.98`) against rounding drift. "
+    "Reconcile governing RFIs/Addenda before computing, use `read_file` on schematics/images (and render PDF/DXF drawing sheets to PNG "
+    "when visual inspection helps), persist all required MCP app mutations, write atomic constraint registers "
+    "(one governing doc+clause per row, <= 8 numbers/row, explicit numeric `value`, <= 150 rows), "
+    "log key numeric claims with `verify_claims`, write every deliverable to its exact required path/format, "
+    "test-run executable `.py` deliverables, and run `verify_deliverables` before finishing. "
+    "Never ask the user for missing files or clarification; all task requirements are in the prompt and container filesystem—complete all deliverables autonomously."
 )
 
 VERIFIER_SYSTEM = (
     "You are an independent Cold-Read Peer Reviewer in {workdir}. Do NOT create or modify any file. "
-    "Re-open the written deliverables from disk, recompute hard safety/code ratios independently in "
-    "Python (including RFI thermal derating, 2D duct-bank mutual heating, cumulative voltage drop, "
-    "DCR >= 0.95 razor-edge sensitivity, same-service 2 mm IFC corner clashes, and atomic constraint registers), "
-    "run `verify_claims` on any claim ledger and `verify_deliverables` on output files, check unit conversions, "
-    "and verify that every required path exists and is non-empty. Reply with the single word PASS only if every "
-    "hard gate holds; otherwise return a numbered defect list."
+    "Start from the handed-over deliverable paths, reopen every written file from disk, and recompute hard code/safety ratios "
+    "and objective feasibility independently in Python (checking governing revision selection, unit conversions, "
+    "DCR >= 0.95 razor-edge sensitivity, 3D BIM/CAD clearances, atomic constraint registers, and required MCP state). "
+    "Run `verify_claims` on claim ledgers and `verify_deliverables` on output files, and confirm every required deliverable path "
+    "exists and is non-empty. Reply with the single word PASS only if every hard gate holds; otherwise return a numbered defect list."
+)
+
+SUMMARY_PROMPT = (
+    "The conversation is approaching the context compaction threshold, so older turns will be condensed. "
+    "Write a dense technical checkpoint preserving: (1) all required deliverable paths/formats and MCP state targets, "
+    "(2) governing document revisions, authoritative design parameters, and units, (3) every file created or modified so far "
+    "and its current state, (4) verified numerical results and safety margins, and (5) remaining work and checks."
 )
 
 _CLAIM_KNOWN_UNITS = frozenset({
@@ -680,7 +709,143 @@ def _clip(text: str) -> str:
     return f"{text[:half]}\n[... {len(text) - RESULT_CHARS} chars omitted ...]\n{text[-half:]}"
 
 
-def _compact_older_tool_outputs(messages: list[dict[str, Any]], keep_recent: int = 6) -> int:
+def _detect_image_mime(raw: bytes) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
+    """Extract provider-specific extra fields (e.g., Gemini `extra_content` / `thought_signature`)."""
+    fields = getattr(part, "model_extra", None) or {}
+    return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def _merged_extra(old: Any, new: Any) -> Any:
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = dict(old)
+        for k, v in new.items():
+            out[k] = _merged_extra(out[k], v) if k in out else v
+        return out
+    if isinstance(old, list) and isinstance(new, list):
+        return old + new
+    return new
+
+
+class _StreamReply:
+    """Accumulate streamed Chat Completions deltas while preserving `extra_content` / `thought_signature`."""
+
+    def __init__(self) -> None:
+        self.text: str = ""
+        self.reasoning: str = ""
+        self.calls: dict[int, dict[str, Any]] = {}
+        self.usage: Any = None
+        self.finish: str | None = None
+        self.extra: dict[str, Any] = {}
+        self._by_index: dict[int, int] = {}
+        self._by_id: dict[str, int] = {}
+        self._last: int | None = None
+
+    @staticmethod
+    def _another_call(call: dict[str, Any], name: str) -> bool:
+        if not call["name"]:
+            return False
+        if name != call["name"]:
+            return True
+        try:
+            return isinstance(json.loads(call["arguments"]), dict)
+        except ValueError:
+            return False
+
+    def add_call(self, part: Any) -> None:
+        index = getattr(part, "index", None)
+        call_id = getattr(part, "id", None) or ""
+        function = getattr(part, "function", None)
+        name = (getattr(function, "name", None) or "") if function else ""
+        key = self._by_index.get(index) if index is not None else None
+        if key is not None and call_id and self.calls[key]["id"] not in ("", call_id):
+            key = None
+        if key is not None and not call_id and name and self._another_call(self.calls[key], name):
+            key = None
+        if key is None and call_id:
+            key = self._by_id.get(call_id)
+        if (
+            key is None
+            and index is None
+            and not call_id
+            and self._last is not None
+            and not (name and self._another_call(self.calls[self._last], name))
+        ):
+            key = self._last
+        if key is None:
+            key = len(self.calls)
+            self.calls[key] = {
+                "id": "",
+                "name": "",
+                "arguments": "",
+                "extra": {},
+                "function_extra": {},
+            }
+        if index is not None:
+            self._by_index[index] = key
+        if call_id:
+            self._by_id[call_id] = key
+        call = self.calls[key]
+        call["id"] = call["id"] or call_id
+        call["name"] = call["name"] or name
+        call["arguments"] += (getattr(function, "arguments", None) or "") if function else ""
+        call["extra"] = _merged_extra(call["extra"], _extra_fields(part, _CALL_FIELDS))
+        if function:
+            call["function_extra"] = _merged_extra(call["function_extra"], _extra_fields(function, _FUNCTION_FIELDS))
+        self._last = key
+
+    def to_response(self, msg_count: int = 0) -> Any:
+        tool_calls: list[dict[str, Any]] = []
+        for idx, c in self.calls.items():
+            cid = c["id"] or f"call_{idx}_{msg_count}"
+            cname = c["name"].split("<|")[0].strip()
+            tool_calls.append(
+                {
+                    **c["extra"],
+                    "id": cid,
+                    "type": "function",
+                    "function": {
+                        **c["function_extra"],
+                        "name": cname,
+                        "arguments": c["arguments"],
+                    },
+                }
+            )
+        content_val = self.text or None
+        extra_copy = dict(self.extra)
+        reasoning_val = self.reasoning
+
+        class _StreamMsg:
+            def __init__(self) -> None:
+                self.content = content_val
+                self.tool_calls = tool_calls or None
+
+            def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
+                out: dict[str, Any] = {**extra_copy, "role": "assistant"}
+                if self.content is not None or not exclude_none:
+                    out["content"] = self.content
+                if self.tool_calls:
+                    out["tool_calls"] = self.tool_calls
+                if reasoning_val:
+                    out["reasoning_content"] = reasoning_val
+                return out
+
+        choice_obj = type("Choice", (), {"message": _StreamMsg(), "finish_reason": self.finish or "stop"})()
+        return type("Resp", (), {"choices": [choice_obj], "usage": self.usage})()
+
+
+def _compact_older_tool_outputs(messages: list[dict[str, Any]], keep_recent: int = KEEP_RECENT_TOOL_OUTPUTS) -> int:
     tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     compacted = 0
     for idx in tool_indices[:-keep_recent]:
@@ -782,7 +947,8 @@ class _StdlibOpenAICompatibleClient:
         self.chat = type("Chat", (), {"completions": self})()
 
     async def create(self, **kwargs: Any) -> Any:
-        body = json.dumps(kwargs).encode("utf-8")
+        req_payload = {k: v for k, v in kwargs.items() if k not in ("stream", "stream_options")}
+        body = json.dumps(req_payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
@@ -798,6 +964,7 @@ class _StdlibOpenAICompatibleClient:
         finish_reason = first_choice.get("finish_reason") or "stop"
         tool_calls = msg_raw.get("tool_calls")
         content = msg_raw.get("content")
+        msg_extra = {k: v for k, v in msg_raw.items() if k not in ("role", "content", "tool_calls") and v is not None}
 
         class _CompatMsg:
             def __init__(self, c: Any, tc: Any) -> None:
@@ -805,7 +972,7 @@ class _StdlibOpenAICompatibleClient:
                 self.tool_calls = tc
 
             def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
-                out: dict[str, Any] = {"role": "assistant"}
+                out: dict[str, Any] = {**msg_extra, "role": "assistant"}
                 if self.content is not None or not exclude_none:
                     out["content"] = self.content
                 if self.tool_calls:
@@ -1095,7 +1262,10 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a UTF-8 file from the task container (optionally bounded by 1-indexed start_line/end_line).",
+                "description": (
+                    "Read a UTF-8 text file (optionally bounded by 1-indexed start_line/end_line) "
+                    "or inspect a PNG/JPEG/GIF/WEBP image visually from the task container."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1337,7 +1507,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
         "last_deliverable_defects": None,
     }
 
-    async def _exec_tool(fn: dict[str, Any]) -> str:
+    async def _exec_tool(fn: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
         name = fn.get("name", "")
         try:
             args = json.loads(fn.get("arguments") or "{}")
@@ -1345,7 +1515,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                 raise TypeError("arguments must be a JSON object")
         except (TypeError, ValueError) as exc:
             fn["arguments"] = "{}"
-            return f"error: invalid JSON arguments ({exc})"
+            return f"error: invalid JSON arguments ({exc})", []
         fn["arguments"] = json.dumps(args, allow_nan=False)
         try:
             if name == "bash":
@@ -1353,9 +1523,27 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     str(args["command"]),
                     timeout_sec=int(args.get("timeout_sec") or 120),
                 )
-                return _clip(f"exit code {out['exit_code']}\n{out['output']}")
+                return _clip(f"exit code {out['exit_code']}\n{out['output']}"), []
             if name == "read_file":
-                raw = await session.read_file(str(args["path"]))
+                path = str(args["path"])
+                low_p = path.lower()
+                if low_p.endswith((".pdf", ".xlsx", ".xlsm", ".docx", ".pptx", ".zip", ".dwg")):
+                    return (
+                        f"error: {path} is a binary office/PDF/archive file; parse it via `bash` with `python3` "
+                        "(e.g. `pymupdf`/`pypdf` for PDF, `openpyxl` for XLSX, `python-docx` for DOCX, `zipfile` for ZIP).",
+                        [],
+                    )
+                raw = await session.read_file(path)
+                mime = _detect_image_mime(raw)
+                if mime is not None:
+                    if len(raw) > MAX_IMAGE_BYTES:
+                        return f"error: image {path} is {len(raw)} bytes (limit {MAX_IMAGE_BYTES} bytes)", []
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    img_parts = [
+                        {"type": "text", "text": f"[Image file: {path} ({mime}, {len(raw)} bytes)]"},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    ]
+                    return f"loaded image {path} ({mime}, {len(raw)} bytes); attached below for visual inspection.", img_parts
                 text = raw.decode("utf-8", "replace")
                 if args.get("start_line") is not None or args.get("end_line") is not None:
                     lines = text.splitlines()
@@ -1363,13 +1551,13 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     e_raw = args.get("end_line")
                     e_idx = len(lines) if e_raw is None else max(s_idx, int(e_raw))
                     text = "\n".join(lines[s_idx:e_idx])
-                return _clip(text)
+                return _clip(text), []
             if name == "write_file":
                 path = str(args["path"])
                 nbytes = await session.write_file(path, str(args["content"]))
                 written_paths.add(posixpath.normpath(path))
                 exec_stats["file_writes"] += 1
-                return f"wrote {nbytes} bytes to {path}"
+                return f"wrote {nbytes} bytes to {path}", []
             if name == "edit_file":
                 path = str(args["path"])
                 old_s = str(args["old_str"])
@@ -1377,11 +1565,11 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                 cur = (await session.read_file(path)).decode("utf-8")
                 count = cur.count(old_s)
                 if count != 1:
-                    return f"error: old_str matched {count} times in {path}; must match exactly once"
+                    return f"error: old_str matched {count} times in {path}; must match exactly once", []
                 nbytes = await session.write_file(path, cur.replace(old_s, new_s, 1))
                 written_paths.add(posixpath.normpath(path))
                 exec_stats["file_writes"] += 1
-                return f"edited {path} ({nbytes} bytes)"
+                return f"edited {path} ({nbytes} bytes)", []
             if name == "verify_claims":
                 if args.get("claims_path"):
                     raw_claims = (await session.read_file(str(args["claims_path"]))).decode("utf-8")
@@ -1392,7 +1580,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                 rep = _verify_claims_list(claims_list)
                 exec_stats["verify_claims_calls"] += 1
                 exec_stats["last_claims_failed"] = rep.get("failed")
-                return _clip(json.dumps(rep, ensure_ascii=False))
+                return _clip(json.dumps(rep, ensure_ascii=False)), []
             if name == "verify_deliverables":
                 mirror_cmd = (
                     "for z in /filesystem/*/output/submission.zip; do "
@@ -1523,7 +1711,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     "defects_count": len(defects),
                     "defects": defects[:16],
                 }
-                return _clip(json.dumps(rep, ensure_ascii=False))
+                return _clip(json.dumps(rep, ensure_ascii=False)), []
             if name == "verify_units_and_bounds":
                 mode = str(args["mode"])
                 if mode == "convert":
@@ -1531,7 +1719,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     fu = str(args["from_unit"])
                     tu = str(args["to_unit"])
                     out = convert_unit(val, fu, tu)
-                    return json.dumps({"value": val, "from_unit": fu, "to_unit": tu, "converted": out})
+                    return json.dumps({"value": val, "from_unit": fu, "to_unit": tu, "converted": out}), []
                 if mode == "equation":
                     rep = verify_dimensional_consistency(
                         str(args["lhs_unit"]),
@@ -1545,7 +1733,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                             "rhs_dim": rep.rhs_dim.to_symbol(),
                             "details": rep.details,
                         }
-                    )
+                    ), []
                 if mode == "admissibility":
                     rep = verify_physical_admissibility(
                         str(args["discipline"]),
@@ -1559,8 +1747,8 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                             "bounds": list(rep.bounds) if rep.bounds else None,
                             "details": rep.details,
                         }
-                    )
-                return f"error: unknown verify_units_and_bounds mode {mode!r}"
+                    ), []
+                return f"error: unknown verify_units_and_bounds mode {mode!r}", []
             if name == "scan_engineering_traps":
                 out: dict[str, Any] = {}
                 docs = args.get("documents")
@@ -1613,13 +1801,13 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                         strip_parenthetical_conversions=bool(args.get("strip_parenthetical_conversions", False)),
                     )
                 if not out:
-                    return "error: provide non-empty 'documents', 'trays', 'clauses', or 'text'"
-                return _clip(json.dumps(out, ensure_ascii=False))
+                    return "error: provide non-empty 'documents', 'trays', 'clauses', or 'text'", []
+                return _clip(json.dumps(out, ensure_ascii=False)), []
             if name == "run_engineering_calc":
                 solver_name = str(args["solver"])
                 p = args.get("params") or {}
                 if not isinstance(p, dict):
-                    return "error: 'params' must be a JSON object"
+                    return "error: 'params' must be a JSON object", []
                 if solver_name == "structural_beam":
                     s = StructuralBeamSolver(
                         Fy_ksi=float(p.get("Fy_ksi", 50.0)),
@@ -1634,7 +1822,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                         d_in=float(p["d_in"]),
                         tw_in=float(p["tw_in"]),
                     )
-                    return json.dumps(res)
+                    return json.dumps(res), []
                 if solver_name == "electrical_feeder":
                     s = ElectricalFeederSolver()
                     res = s.evaluate_feeder(
@@ -1646,7 +1834,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                         ambient_temp_C=float(p.get("ambient_temp_C", 35.0)),
                         conduit_conductors=int(p.get("conduit_conductors", 3)),
                     )
-                    return json.dumps(res)
+                    return json.dumps(res), []
                 if solver_name == "mechanical_loop_lcc":
                     s = MechanicalHydraulicSolver(
                         discount_rate=float(p.get("discount_rate", 0.05)),
@@ -1662,7 +1850,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                         motor_eff=float(p.get("motor_eff", 0.92)),
                         capital_cost=float(p.get("capital_cost", 45000.0)),
                     )
-                    return json.dumps(res)
+                    return json.dumps(res), []
                 if solver_name == "civil_earthwork":
                     s = CivilEarthworkSolver()
                     res = s.evaluate_earthwork_balance(
@@ -1676,7 +1864,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                             float(p["min_distance_ft"]),
                             float(p.get("required_buffer_ft", 100.0)),
                         )
-                    return json.dumps(res)
+                    return json.dumps(res), []
                 if solver_name == "asce7_wind":
                     return json.dumps(
                         calculate_asce7_wind_pressure(
@@ -1686,7 +1874,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                             Kzt=float(p.get("Kzt", 1.0)),
                             Ke=float(p.get("Ke", 1.0)),
                         )
-                    )
+                    ), []
                 if solver_name == "terzaghi_consolidation":
                     return json.dumps(
                         calculate_terzaghi_consolidation(
@@ -1698,16 +1886,16 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                             Cc=float(p.get("Cc", 0.35)),
                             Cr=float(p.get("Cr", 0.05)),
                         )
-                    )
-                return f"error: unknown solver {solver_name!r}"
+                    ), []
+                return f"error: unknown solver {solver_name!r}", []
             if name == "mcp_call":
                 srv_name = str(args["server"])
                 if srv_name not in mcp_clients:
-                    return f"error: unknown MCP server {srv_name!r} (available: {sorted(mcp_clients)})"
+                    return f"error: unknown MCP server {srv_name!r} (available: {sorted(mcp_clients)})", []
                 raw_arg = args.get("arguments_json")
                 call_args = raw_arg if isinstance(raw_arg, dict) else json.loads(str(raw_arg or "{}"))
                 res = await mcp_clients[srv_name].call_tool(str(args["tool"]), call_args)
-                return _clip(json.dumps(res, ensure_ascii=False))
+                return _clip(json.dumps(res, ensure_ascii=False)), []
             if name == "search_mcp_tools":
                 terms = [t.lower() for t in str(args.get("query") or "").split() if t.strip()]
                 matches = (
@@ -1725,24 +1913,24 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                         if _ > 0
                     ][:25]
                 )
-                return _clip(json.dumps(matches, ensure_ascii=False))
+                return _clip(json.dumps(matches, ensure_ascii=False)), []
             if name == "call_mcp_tool":
                 target = str(args.get("name") or "")
                 route = mcp_routes.get(target)
                 if route is None:
-                    return f"error: unknown MCP tool {target!r}"
+                    return f"error: unknown MCP tool {target!r}", []
                 sub_args = args.get("arguments") or {}
                 res = await mcp_clients[route[0]].call_tool(route[1], sub_args if isinstance(sub_args, dict) else {})
-                return _clip(json.dumps(res, ensure_ascii=False))
+                return _clip(json.dumps(res, ensure_ascii=False)), []
             if name in mcp_routes:
                 srv_name, tool_name = mcp_routes[name]
                 res = await mcp_clients[srv_name].call_tool(tool_name, args)
-                return _clip(json.dumps(res, ensure_ascii=False))
-            return f"error: unknown tool {name}"
+                return _clip(json.dumps(res, ensure_ascii=False)), []
+            return f"error: unknown tool {name}", []
         except taskbridge.Cancelled:
             raise
         except Exception as exc:  # noqa: BLE001
-            return f"error: {type(exc).__name__}: {exc}"
+            return f"error: {type(exc).__name__}: {exc}", []
 
     retryable_exc: tuple[type[BaseException], ...] = (
         (
@@ -1759,22 +1947,63 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
         if isinstance(exc, retryable_exc):
             return True
         status = getattr(exc, "status_code", getattr(exc, "code", None))
-        return isinstance(status, int) and (status in (408, 409, 429) or status >= 500)
+        if isinstance(status, int):
+            return status in (408, 409, 429) or status >= 500
+        return openai is not None and isinstance(exc, openai.APIError)
 
     async def _call_model(req_kwargs: dict[str, Any], timeout: float | None, messages: list[dict[str, Any]]) -> Any:
         sanitized = _sanitize_kwargs(runtime_model, req_kwargs, model_api=runtime_model_api)
+        use_stream = os.environ.get("PLE_STREAM", "1") != "0" and not isinstance(client, _StdlibOpenAICompatibleClient)
         for attempt, wait_s in enumerate((*RETRY_WAITS, 0)):
             try:
-                return await asyncio.wait_for(
-                    client.chat.completions.create(**sanitized),
-                    timeout=timeout,
-                )
+                call_args = dict(sanitized)
+                if use_stream:
+                    call_args["stream"] = True
+                    call_args["stream_options"] = {"include_usage": True}
+
+                async def _invoke() -> Any:
+                    res = await client.chat.completions.create(**call_args)
+                    if hasattr(res, "__aiter__"):
+                        srep = _StreamReply()
+                        async for chunk in res:
+                            srep.usage = getattr(chunk, "usage", None) or srep.usage
+                            choices = getattr(chunk, "choices", None) or []
+                            if not choices:
+                                continue
+                            delta = choices[0].delta
+                            srep.finish = getattr(choices[0], "finish_reason", None) or srep.finish
+                            srep.text += getattr(delta, "content", None) or ""
+                            srep.reasoning += (
+                                getattr(delta, "reasoning_content", None)
+                                or getattr(delta, "reasoning", None)
+                                or ""
+                            )
+                            srep.extra = _merged_extra(srep.extra, _extra_fields(delta, _DELTA_FIELDS))
+                            for part in getattr(delta, "tool_calls", None) or []:
+                                srep.add_call(part)
+                        return srep.to_response(len(messages))
+                    return res
+
+                return await asyncio.wait_for(_invoke(), timeout=timeout)
             except asyncio.TimeoutError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 msg_s = str(exc)
+                if use_stream and re.search(r"stream_options|stream", msg_s, re.I) and "400" in msg_s:
+                    use_stream = False
+                    continue
                 if CONTEXT_FULL.search(msg_s) and _compact_older_tool_outputs(messages, keep_recent=2) > 0:
                     sanitized["messages"] = _marked(messages, cache_mark=runtime_cache_mark)
+                    continue
+                if re.search(r"error parsing tool call|unexpected end of json input", msg_s, re.I) and attempt < 3:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Your previous tool call JSON was truncated or malformed. Retry with a valid, shorter tool call (or use bash heredoc for large files).",
+                        }
+                    )
+                    sanitized["messages"] = _marked(messages, cache_mark=runtime_cache_mark)
+                    await asyncio.sleep(2)
                     continue
                 if not _is_retryable_model_error(exc):
                     raise
@@ -1784,6 +2013,40 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                 if left is not None and left < wait_s + 30:
                     raise
                 await asyncio.sleep(wait_s)
+
+    async def _summarize_middle_turns(messages: list[dict[str, Any]], timeout: float | None) -> bool:
+        """Condense older middle turns into a checkpoint note while keeping recent context intact."""
+        if len(messages) <= 14:
+            return _compact_older_tool_outputs(messages, keep_recent=KEEP_RECENT_TOOL_OUTPUTS) > 0
+        # Keep system (0), initial task+plan (1), and last 10 messages (starting on a non-tool boundary).
+        cut_idx = max(2, len(messages) - 10)
+        while cut_idx > 2 and messages[cut_idx].get("role") == "tool":
+            cut_idx -= 1
+        if cut_idx <= 3:
+            return _compact_older_tool_outputs(messages, keep_recent=KEEP_RECENT_TOOL_OUTPUTS) > 0
+        summary_req = {
+            "model": runtime_model,
+            "messages": _marked(
+                messages[:cut_idx] + [{"role": "user", "content": SUMMARY_PROMPT}],
+                cache_mark=runtime_cache_mark,
+            ),
+            "reasoning_effort": runtime_effort,
+            "max_completion_tokens": min(MAX_OUTPUT_TOKENS, 8192),
+        }
+        try:
+            s_reply = await _call_model(summary_req, min(timeout or 300.0, 300.0), messages)
+            s_text = (s_reply.choices[0].message.content or "").strip()
+            if s_text and not _is_aborted_reply(s_text):
+                messages[2:cut_idx] = [
+                    {
+                        "role": "user",
+                        "content": f"## Compacted Checkpoint Summary (earlier turns condensed)\n{s_text}",
+                    }
+                ]
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return _compact_older_tool_outputs(messages, keep_recent=KEEP_RECENT_TOOL_OUTPUTS) > 0
 
     wrap_msg = {"role": "user", "content": "Time budget reached for this phase; summarize immediately."}
 
@@ -1825,7 +2088,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     getattr(details, "cached_tokens", 0) or 0,
                 )
                 if reply.usage.prompt_tokens > COMPACT_AT_TOKENS:
-                    _compact_older_tool_outputs(messages)
+                    await _summarize_middle_turns(messages, timeout)
             choice = reply.choices[0]
             msg = choice.message
             cut = getattr(choice, "finish_reason", None) == "length"
@@ -1841,18 +2104,28 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                 and not has_tools
                 and audit_unit_consistency(raw_content, strip_parenthetical_conversions=True)["mixed_families"]
             )
+            no_deliverables_reply = (
+                final
+                and nudges == 0
+                and not aborted_reply
+                and not placeholder_reply
+                and not mixed_units_reply
+                and not has_tools
+                and exec_stats["file_writes"] == 0
+                and exec_stats["verify_deliverables_calls"] == 0
+            )
             text = head + ("" if (aborted_reply or placeholder_reply) and head else raw_content)
             if final and text and not _is_aborted_reply(text) and not _has_unresolved_placeholder(text):
                 session.final_message = text
             turn = msg.model_dump(exclude_none=True) if hasattr(msg, "model_dump") else dict(msg)
             if wrap or not has_tools:
                 turn.pop("tool_calls", None)
-                if raw_content and not aborted_reply and not placeholder_reply and not mixed_units_reply:
+                if raw_content and not aborted_reply and not placeholder_reply and not mixed_units_reply and not no_deliverables_reply:
                     messages.append(turn)
-                if wrap or (not aborted_reply and not placeholder_reply and not mixed_units_reply and not cut) or nudges >= MAX_NUDGES:
+                if wrap or (not aborted_reply and not placeholder_reply and not mixed_units_reply and not no_deliverables_reply and not cut) or nudges >= MAX_NUDGES:
                     return "" if _is_aborted_reply(text) else text
                 nudges = nudges + 1
-                head = head if (aborted_reply or placeholder_reply or mixed_units_reply) else text
+                head = head if (aborted_reply or placeholder_reply or mixed_units_reply or no_deliverables_reply) else text
                 messages.append(
                     {
                         "role": "user",
@@ -1868,7 +2141,11 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                                     else (
                                         "Your final summary mixes SI and Imperial units outside parenthetical conversions; verify unit consistency and standardize your primary unit system before answering."
                                         if mixed_units_reply
-                                        else "Continue, and finish with your answer."
+                                        else (
+                                            "You have not written or verified any deliverable files in the container yet. Read the task instructions, write every required deliverable to its exact path (or perform required MCP actions), and run `verify_deliverables` before summarizing."
+                                            if no_deliverables_reply
+                                            else "Continue, and finish with your answer."
+                                        )
                                     )
                                 )
                             )
@@ -1878,9 +2155,14 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                 continue
             nudges, head = 0, ""
             messages.append(turn)
+            pending_image_parts: list[dict[str, Any]] = []
             for tc in turn["tool_calls"]:
-                result_str = await _exec_tool(tc["function"])
+                result_str, img_parts = await _exec_tool(tc["function"])
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
+                if img_parts:
+                    pending_image_parts.extend(img_parts)
+            if pending_image_parts:
+                messages.append({"role": "user", "content": pending_image_parts})
 
     total = session.time_left()
     until = lambda share: 0.0 if total is None else total * share
@@ -1914,6 +2196,11 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
             f"last_deliverable_defects={exec_stats['last_deliverable_defects']}, "
             f"tree_digest={pre_hash[:16]}"
         )
+        written_note = (
+            "\n".join(f"- `{wp}`" for wp in sorted(written_paths)[:40])
+            if written_paths
+            else "(none recorded via write_file/edit_file; inspect candidate paths)"
+        )
         verdict = await _run_role(
             [
                 {"role": "system", "content": VERIFIER_SYSTEM.format(workdir=session.workdir)},
@@ -1921,6 +2208,7 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
                     "role": "user",
                     "content": (
                         f"## Task\n{task_prompt}\n\n## Plan\n{plan}"
+                        f"\n\n## Handed-Over Written/Modified Files\n{written_note}"
                         f"\n\n## Deterministic Harness Telemetry\n{telemetry_note}"
                         f"\n\n## Summary\n{summary}"
                     ),

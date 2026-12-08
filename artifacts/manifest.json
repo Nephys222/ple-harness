@@ -1,0 +1,65 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-08T07:43:57Z",
+  "harness": {
+    "name": "ple-harness",
+    "model_api": "openai-compatible/qwen3:14b",
+    "tree": "2b98edc26c68e6bee38d651f57188e23006fcd4490a1e99967e4c09fc34e6528",
+    "files": {
+      ".gitignore": "100644 0049b390bad32e53ef0df8470a974224b92d5c58",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 8be252a8b2e75847eee3087e8d862877dc06ca80",
+      "description.md": "100644 dcb07dd1042d2c8d42153143d8ec219f3981fc8c",
+      "harness/__init__.py": "100644 1ab00750760f7f0b03678b38816ee5982f3c1ffd",
+      "harness/engineering.py": "100644 460ea3a1c687621a2f706208d5272aae4d80b9ff",
+      "harness/physics.py": "100644 084a8d3723ac9bef2ed4d24b78ed99097c7184e6",
+      "harness/preflight.py": "100644 d77c9898737031de2cfec620e8bfd251ec609a06",
+      "harness/solvers.py": "100644 9a2e8298b224254dffea4d0e4b71d3cf65ce01b2",
+      "requirements.txt": "100644 a1c7a076e5a2cd7ab14843ad5b5266e5e8511b32",
+      "serve.py": "100644 555e46e84ad1b2aa994641f09e87c85cb82199e0",
+      "submission.yaml": "100644 2c0c617379e7f0f4d55c119bcde79e384ab2362d",
+      "taskbridge.py": "100644 009617aa38fa6ffd6b0b274617b12fc136900edb"
+    },
+    "commit": "9346fe313b75d10799f6f3dd4eac041759f01828",
+    "dirty": true
+  },
+  "tasks": {
+    "fire-test-validation-memo": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ple-harness-20261207-145431",
+      "trial": "fire-test-validation-memo__ePyHrtW",
+      "ended": "ok; graded again from its deliverables",
+      "reward": 0.0,
+      "tree": "3e4f009683014acdd7a9573ab5d268e6a65a47e671fc899e2ab245f9ff7232eb",
+      "files": {},
+      "final_message": "cde18a214e81b66b5a0cf29bc4dc614b4bcac693",
+      "deleted": [],
+      "skipped": []
+    },
+    "landscape-sheet-revision": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ple-harness-20261208-112240",
+      "trial": "landscape-sheet-revision__XQpLTVj",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "452ddbde1ab71d8c2d6ae473f1b3c2122eb336f564bc25114a2c694193d128e2",
+      "files": {},
+      "final_message": "5230e00d4e1778ebb8f196016da7b4dc345f1183",
+      "deleted": [],
+      "skipped": []
+    },
+    "frame-extension-method": {
+      "run": "ple-harness-20261208-121311",
+      "trial": "frame-extension-method__BbVKqnR",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "2b98edc26c68e6bee38d651f57188e23006fcd4490a1e99967e4c09fc34e6528",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {},
+      "final_message": "2297d78c2a25f839cfedd3eab9f72c5d29a208cf",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
