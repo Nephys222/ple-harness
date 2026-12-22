@@ -30,6 +30,7 @@ import os
 import posixpath
 import re
 import shlex
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -94,6 +95,7 @@ KEEP_RECENT_TOOL_OUTPUTS = 12
 CUT_KEEP = 1_200
 MAX_IMAGE_BYTES = 5 << 20
 RETRY_WAITS = (5, 15, 30, 60, 120, 180)
+MIN_CALL_INTERVAL_SEC = max(0.0, float(os.environ.get("PLE_MIN_CALL_INTERVAL_SEC", "0")))
 MCP_DIRECT_LIMIT = 80
 MCP_SEARCH_CAP = 50
 CLAIM_MARGIN_WARN_RATIO = 0.95
@@ -1951,11 +1953,21 @@ async def solve(session: taskbridge.Session, *, client: Any = None) -> str:
             return status in (408, 409, 429) or status >= 500
         return openai is not None and isinstance(exc, openai.APIError)
 
+    last_call_ts = 0.0
+
     async def _call_model(req_kwargs: dict[str, Any], timeout: float | None, messages: list[dict[str, Any]]) -> Any:
+        nonlocal last_call_ts
         sanitized = _sanitize_kwargs(runtime_model, req_kwargs, model_api=runtime_model_api)
         use_stream = os.environ.get("PLE_STREAM", "1") != "0" and not isinstance(client, _StdlibOpenAICompatibleClient)
         for attempt, wait_s in enumerate((*RETRY_WAITS, 0)):
             try:
+                if MIN_CALL_INTERVAL_SEC > 0.0:
+                    gap = MIN_CALL_INTERVAL_SEC - (time.monotonic() - last_call_ts)
+                    if gap > 0.0:
+                        left = session.time_left()
+                        if left is None or left > gap + 30.0:
+                            await asyncio.sleep(gap)
+                last_call_ts = time.monotonic()
                 call_args = dict(sanitized)
                 if use_stream:
                     call_args["stream"] = True
